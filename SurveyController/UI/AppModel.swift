@@ -96,7 +96,20 @@ public final class AppModel {
         )
     }
 
+    func canSelectWizardStep(_ step: WizardStep) -> Bool {
+        guard !isRunning, step.rawValue <= maxReachedStep.rawValue else { return false }
+        return WizardStep.allCases.allSatisfy { candidate in
+            candidate.rawValue < wizardStep.rawValue || candidate.rawValue >= step.rawValue || isValid(candidate)
+        }
+    }
+
+    func selectWizardStep(_ step: WizardStep) {
+        guard canSelectWizardStep(step) else { return }
+        goToStep(step)
+    }
+
     public func nextStep() {
+        guard !isRunning, currentStepValid else { return }
         if let next = WizardStep(rawValue: wizardStep.rawValue + 1) {
             goToStep(next)
         }
@@ -109,8 +122,10 @@ public final class AppModel {
     }
 
     /// 当前步骤是否允许继续（向导的分步校验）。
-    public var currentStepValid: Bool {
-        switch wizardStep {
+    public var currentStepValid: Bool { isValid(wizardStep) }
+
+    private func isValid(_ step: WizardStep) -> Bool {
+        switch step {
         case .survey:
             return parsePhase == .ready
         case .answers:
@@ -385,7 +400,7 @@ public final class AppModel {
     }
 
     public func startRun() async {
-        guard canStart else { return }
+        guard canStart, preflight.errors.isEmpty else { return }
         let snapshot: RuntimeConfig
         do {
             snapshot = try ConfigCodec.compileRunSnapshot(runtimeConfig)
