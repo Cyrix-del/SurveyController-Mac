@@ -2,8 +2,7 @@ import SwiftUI
 
 struct WizardStepBar: View {
     let current: AppModel.WizardStep
-    let maxReached: AppModel.WizardStep
-    let running: Bool
+    let canSelect: (AppModel.WizardStep) -> Bool
     let onSelect: (AppModel.WizardStep) -> Void
 
     var body: some View {
@@ -37,7 +36,7 @@ struct WizardStepBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(running || step.rawValue > maxReached.rawValue)
+                .disabled(!canSelect(step))
                 .accessibilityLabel(step.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }

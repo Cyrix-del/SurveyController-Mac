@@ -264,4 +264,24 @@ final class WjxHtmlParserTests: XCTestCase {
             XCTAssertTrue(error is SurveyStoppedError)
         }
     }
+
+    func test_verified_name_and_multi_blank_labels() throws {
+        let html = """
+        <div id="divQuestion"><fieldset>
+          <div topic="1" type="9" gapfill="1">
+            姓名：<input type="text" style="display:none"><label class="textEdit"><span class="textCont" contenteditable="true"></span></label>
+            年龄：<input type="text" style="display:none"><label class="textEdit"><span class="textCont" contenteditable="true"></span></label>岁
+            <div style="margin-top:8px;"></div>电话：<input type="text" style="display:none"><label class="textEdit"><span class="textCont" contenteditable="true"></span></label>
+          </div>
+          <div topic="2" type="1"><input type="text" verify="姓名"></div>
+          <div topic="3" type="9" gapfill="1" style="display:none" relation="0"></div>
+        </fieldset></div>
+        """
+        let questions = try WjxHtmlParser.parseSurveyQuestions(fromHtml: html)
+        XCTAssertEqual(questions.map(\.textInputs), [3, 1])
+        XCTAssertEqual(questions.first?.textInputLabels, ["姓名", "年龄", "电话"])
+        XCTAssertEqual(questions.last?.textInputLabels, ["姓名"])
+        XCTAssertEqual(DefaultQuestionEntries.build(from: questions).last?.textRandomMode, textRandomName)
+        XCTAssertEqual(try WjxHtmlParser.emptyGapfillQuestionNumbers(html), [3])
+    }
 }

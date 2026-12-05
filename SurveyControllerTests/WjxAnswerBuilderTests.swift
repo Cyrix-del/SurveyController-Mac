@@ -248,7 +248,37 @@ final class HttpLogicPlannerTests: XCTestCase {
             AnswerAction(questionNum: question.num, kind: "choice", selectedIndices: [0])
         }
         XCTAssertEqual(plan.actions.map { $0.questionNum }, [1])
+        XCTAssertEqual(plan.skippedQuestionNums, [2])
         XCTAssertTrue(plan.terminatedEarly)
+    }
+
+    func test_linked_question_termination_keeps_all_later_submission_placeholders() throws {
+        let html = """
+        <div id="divQuestion"><fieldset>
+          <div topic="1" type="3"><div class="ui-controlgroup">
+            <div><input type="radio" value="1"><span class="label">显示</span></div>
+            <div><input type="radio" value="2"><span class="label">隐藏</span></div>
+          </div></div>
+          <div topic="2" type="3" relation="1,1" style="display:none" hasjump="1"><div class="ui-controlgroup">
+            <div><input type="radio" value="1"><span class="label">继续</span></div>
+            <div><input type="radio" value="2" jumpto="1"><span class="label">结束</span></div>
+          </div></div>
+          <div topic="3" type="9" gapfill="1" style="display:none" relation="0"></div>
+          <div topic="4" type="9" gapfill="1"><input type="text"><input type="text"></div>
+        </fieldset></div>
+        """
+        let questions = try WjxHtmlParser.parseSurveyQuestions(fromHtml: html)
+        let emptyQuestions = try WjxHtmlParser.emptyGapfillQuestionNumbers(html)
+        let plan = try HttpLogicPlanner.buildPlan(questions) { question in
+            if question.num == 4 { XCTFail("终止后不应为后续题目生成答案") }
+            return AnswerAction(questionNum: question.num, kind: "choice", selectedIndices: [question.num - 1])
+        }
+        XCTAssertTrue(plan.terminatedEarly)
+        let payload = try WjxSubmitCodec.submitdataFromActions(
+            plan.actions, questions: questions,
+            skippedQuestionNums: plan.skippedQuestionNums, emptyQuestionNums: emptyQuestions
+        )
+        XCTAssertEqual(payload, "1$1}2$2}3$}4$(跳过)^(跳过)")
     }
 
     // 对标 get_http_logic_fallback_reason：回跳拒绝

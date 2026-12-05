@@ -57,6 +57,7 @@ public final class RunEngine: @unchecked Sendable {
     ) async throws -> Bool
 
     public static let maxThreads = 16
+    private static let unknownSubmissionStopThreshold = 5
 
     private let queue = DispatchQueue(label: "surveycontroller.engine")
     private var progress = RunProgress()
@@ -65,6 +66,7 @@ public final class RunEngine: @unchecked Sendable {
     private var submissionWaiters: [CheckedContinuation<Bool?, Never>] = []
     private var intervalWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var consecutiveFailures = 0
+    private var consecutiveUnknownSubmissions = 0
     private var runTask: Task<Void, Never>?
     private let logCapacity = 500
 
@@ -215,6 +217,7 @@ public final class RunEngine: @unchecked Sendable {
             stopRequested = false
             pauseRequested = false
             consecutiveFailures = 0
+            consecutiveUnknownSubmissions = 0
             runTask = Task {
                 await self.run(threadCount: threadCount, config: config, proxyPool: proxyPool, submitHandler: submit)
             }
@@ -309,6 +312,7 @@ public final class RunEngine: @unchecked Sendable {
                     queue.sync {
                         progress.successCount += 1
                         consecutiveFailures = 0
+                        consecutiveUnknownSubmissions = 0
                         if progress.successCount >= progress.target { wakeWaiters() }
                     }
                     updateSlot(slot) { $0.success += 1; $0.status = "已成功" }
@@ -322,14 +326,16 @@ public final class RunEngine: @unchecked Sendable {
                     }
                 }
             } catch {
-                if let selection, !(error is SubmissionResultUnknownError) {
+                let unknown = error is SubmissionResultUnknownError
+                if let selection {
                     await config.selectionRuntime?.release(selection.index)
                 }
-                if let sample, !(error is SubmissionResultUnknownError) {
+                if let sample, !unknown {
                     await config.reverseFill?.retryOnce(sample)
                 }
+                let status = unknown ? "提交结果不确定，本份已丢弃" : "失败"
+                updateSlot(slot) { $0.fail += 1; $0.status = status }
                 recordFailure(error, config: config)
-                updateSlot(slot) { $0.fail += 1; $0.status = "失败" }
                 if let lease {
                     if error is SubmissionVerificationRequiredError {
                         await proxyPool?.markTemporarilyBad(lease)
@@ -337,7 +343,8 @@ public final class RunEngine: @unchecked Sendable {
                         await proxyPool?.markTemporarilyBad(lease)
                     }
                 }
-                appendLog("\(threadName)：提交失败（\(Self.failureCategory(error))）\(error.localizedDescription)")
+                let detail = (error as? SubmissionResultUnknownError)?.detail ?? error.localizedDescription
+                appendLog("\(threadName)：\(status)（\(Self.failureCategory(error))）\(detail)")
             }
             if let lease { await proxyPool?.release(lease) }
 
@@ -359,20 +366,16 @@ public final class RunEngine: @unchecked Sendable {
         queue.sync {
             progress.failCount += 1
             progress.failureReasons[Self.failureCategory(error), default: 0] += 1
-            consecutiveFailures += 1
-            if !(error is SubmissionResultUnknownError) {
-                progress.claimedCount -= 1
-            }
-
+            progress.claimedCount -= 1
             let terminalReason: String?
-            if case .configuration? = error as? AIFillError {
-                terminalReason = error.localizedDescription
-            } else if error is SubmissionResultUnknownError || error is SurveyProviderStatusError {
-                terminalReason = error.localizedDescription
-            } else if config.stopOnFailEnabled && consecutiveFailures >= config.failThreshold {
-                terminalReason = "连续失败已达阈值，任务停止"
+            if let unknown = error as? SubmissionResultUnknownError {
+                if !stopRequested { consecutiveUnknownSubmissions += 1 }
+                terminalReason = consecutiveUnknownSubmissions >= Self.unknownSubmissionStopThreshold
+                    ? "连续 \(Self.unknownSubmissionStopThreshold) 份提交结果不确定，任务停止：\(unknown.detail)"
+                    : nil
             } else {
-                terminalReason = nil
+                consecutiveFailures += 1
+                terminalReason = failureStopReason(error, config: config)
             }
             if let terminalReason, !stopRequested {
                 stopRequested = true
@@ -383,6 +386,17 @@ public final class RunEngine: @unchecked Sendable {
                 wakeSubmissionWaiters()
             }
         }
+    }
+
+    private func failureStopReason(_ error: Error, config: ExecutionConfig) -> String? {
+        if case .configuration? = error as? AIFillError { return error.localizedDescription }
+        if error is SurveyProviderStatusError {
+            return error.localizedDescription
+        }
+        if config.stopOnFailEnabled && consecutiveFailures >= config.failThreshold {
+            return "连续失败已达阈值，任务停止"
+        }
+        return nil
     }
 
     func updateSlot(_ slot: Int, _ update: (inout SlotStatus) -> Void) {

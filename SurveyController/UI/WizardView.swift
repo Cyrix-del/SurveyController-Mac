@@ -12,8 +12,8 @@ struct WizardView: View {
                 if model.wizardStep != .survey {
                     StudioHeading(title: model.wizardStep.workspaceTitle, subtitle: model.surveyTitle.isEmpty ? nil : model.surveyTitle)
                 }
-                WizardStepBar(current: model.wizardStep, maxReached: model.maxReachedStep,
-                              running: model.isRunning, onSelect: model.goToStep)
+                WizardStepBar(current: model.wizardStep, canSelect: model.canSelectWizardStep,
+                              onSelect: model.selectWizardStep)
             }
             .padding(.horizontal, 26)
             .padding(.top, 19)
@@ -101,6 +101,7 @@ struct WizardView: View {
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
                 .tint(StudioStyle.accent)
+                .disabled(model.isRunning || !model.currentStepValid)
             }
         }
         .padding(.horizontal, 24)

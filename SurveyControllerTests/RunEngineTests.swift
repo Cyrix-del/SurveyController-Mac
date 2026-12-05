@@ -120,21 +120,11 @@ final class RunEngineTests: XCTestCase {
         return config
     }
 
-    func waitForFinish(_ engine: RunEngine, timeout: TimeInterval = 10) async -> RunProgress {
-        let stream = engine.progressStream
-        var last = engine.currentProgress()
-        for await event in stream {
-            if case .progress(let progress) = event {
-                last = progress
-                if [.finished, .stopped, .failed].contains(progress.phase) {
-                    return progress
-                }
-            }
-            if case .finished(let progress) = event {
-                return progress
-            }
+    func waitForFinish(_ engine: RunEngine) async -> RunProgress {
+        for await event in engine.progressStream {
+            if case .finished(let progress) = event { return progress }
         }
-        return last
+        return engine.currentProgress()
     }
 
     // 目标份数达成后停止
@@ -221,15 +211,82 @@ final class RunEngineTests: XCTestCase {
         XCTAssertEqual(final.successCount, 1)
     }
 
-    func test_engine_stops_after_unknown_result_even_with_failure_threshold_disabled() async {
+    func test_engine_stops_after_five_unknown_results_even_with_failure_threshold_disabled() async {
         let engine = RunEngine()
-        engine.start(config: makeConfig(target: 4, failStop: false), proxyPool: nil) { @Sendable _, _ in
-            throw SubmissionResultUnknownError(detail: "连接中断")
+        let script = UnknownSubmissionScript([false, false, false, false, false, true])
+        engine.start(config: makeConfig(target: 4, failStop: false), proxyPool: nil) { _, context in
+            try await script.submit(sample: context.state.answerSelection?.index)
+        }
+        let final = await waitForFinish(engine)
+        let samples = await script.samples
+        XCTAssertEqual(final.phase, .failed)
+        XCTAssertEqual(final.failureReasons["提交结果不确定"], 5)
+        XCTAssertEqual(final.claimedCount, 0)
+        XCTAssertEqual(samples, [0, 0, 0, 0, 0])
+    }
+
+    func test_success_resets_the_unknown_result_streak() async {
+        let engine = RunEngine()
+        let script = UnknownSubmissionScript([false, false, false, false, true, false, false, false, false, true])
+        var config = makeConfig(target: 2)
+        config.failThreshold = 1
+        engine.start(config: config, proxyPool: nil) { _, context in
+            try await script.submit(sample: context.state.answerSelection?.index)
+        }
+        let final = await waitForFinish(engine)
+        XCTAssertEqual(final.phase, .finished)
+        XCTAssertEqual(final.successCount, 2)
+        XCTAssertEqual(final.failureReasons["提交结果不确定"], 8)
+        XCTAssertEqual(final.claimedCount, 2)
+    }
+
+    func test_unknown_result_does_not_requeue_reverse_fill_row() async {
+        let engine = RunEngine()
+        let reverseFill = ReverseFillSpec(
+            totalRows: 2,
+            samples: [
+                ReverseFillSample(row: 2, answers: [1: AnswerAction(textValues: ["第一行"])]),
+                ReverseFillSample(row: 3, answers: [1: AnswerAction(textValues: ["第二行"])]),
+            ],
+            unmatched: [], invalidRows: []
+        )
+        var config = makeConfig(target: 1)
+        config.reverseFill = ReverseFillRuntime(reverseFill)
+        engine.start(config: config, proxyPool: nil) { _, context in
+            guard let value = context.state.reverseFillAnswers[1]?.textValues.first else {
+                XCTFail("反填样本应可用")
+                return false
+            }
+            if value == "第一行" { throw SubmissionResultUnknownError(detail: "响应中断") }
+            XCTAssertEqual(value, "第二行")
+            return true
+        }
+        let final = await waitForFinish(engine)
+        XCTAssertEqual(final.phase, .finished)
+        XCTAssertEqual(final.successCount, 1)
+        XCTAssertEqual(final.failureReasons["提交结果不确定"], 1)
+    }
+
+    func test_unknown_limit_applies_across_workers() async {
+        let engine = RunEngine()
+        let script = UnknownSubmissionScript(Array(repeating: false, count: 8))
+        engine.start(config: makeConfig(target: 10, threads: 2, failStop: false), proxyPool: nil) { _, context in
+            try await Task.sleep(for: .milliseconds(5))
+            return try await script.submit(sample: context.state.answerSelection?.index)
         }
         let final = await waitForFinish(engine)
         XCTAssertEqual(final.phase, .failed)
-        XCTAssertEqual(final.failureReasons["提交结果不确定"], 1)
-        XCTAssertEqual(final.claimedCount, 1)
+        XCTAssertTrue((5...6).contains(final.failureReasons["提交结果不确定"] ?? 0))
+        XCTAssertEqual(final.claimedCount, 0)
+    }
+
+    func test_connect_failure_is_distinct_from_a_lost_submission_response() {
+        let connection = HTTPClient.classifyTransportFailure(URLError(.cannotConnectToHost), usingProxy: false)
+        let proxy = HTTPClient.classifyTransportFailure(URLError(.cannotConnectToHost), usingProxy: true)
+        let lostResponse = HTTPClient.classifyTransportFailure(URLError(.networkConnectionLost), usingProxy: true)
+        guard case .connectionNotEstablished = connection, case .proxyConnection = proxy, case .network = lostResponse else {
+            return XCTFail("连接阶段错误和响应中断应保留不同分类")
+        }
     }
 
     // 失败分类（对标 failure_reason）
@@ -280,5 +337,20 @@ private actor RetryOnce {
             throw TransportError.proxyConnection("连接失败")
         }
         return true
+    }
+}
+
+private actor UnknownSubmissionScript {
+    private var outcomes: ArraySlice<Bool>
+    private(set) var samples: [Int] = []
+
+    init(_ outcomes: [Bool]) {
+        self.outcomes = outcomes[...]
+    }
+
+    func submit(sample: Int?) throws -> Bool {
+        if let sample { samples.append(sample) }
+        if outcomes.popFirst() == true { return true }
+        throw SubmissionResultUnknownError(detail: "连接中断")
     }
 }

@@ -5,7 +5,7 @@ enum TencentProvider {
     private static let locales = ["zhs", "zht", "zh", "en"]
     private static let typeCodes = [
         "radio": "3", "checkbox": "4", "select": "7", "text": "1", "textarea": "1", "number": "1",
-        "nps": "5", "star": "5", "matrix_radio": "6", "matrix_star": "6",
+        "nps": "5", "star": "5", "matrix_radio": "6", "matrix_star": "6", "chained_selects": "7",
     ]
 
     private struct Endpoint {
@@ -36,7 +36,7 @@ enum TencentProvider {
             do {
                 let meta = try await fetch("meta", endpoint: endpoint, headers: headers, locale: locale, client: client)
                 let content = try await fetch("questions", endpoint: endpoint, headers: headers, locale: locale, client: client)
-                let questions = standardize(content.objects("questions"))
+                let questions = try standardize(content.objects("questions"))
                 if !questions.isEmpty {
                     return SurveyDefinition(
                         provider: .qq,
@@ -146,7 +146,7 @@ enum TencentProvider {
         return data
     }
 
-    static func standardize(_ raw: [ProviderJSON]) -> [SurveyQuestionMeta] {
+    static func standardize(_ raw: [ProviderJSON]) throws -> [SurveyQuestionMeta] {
         var pages: [String: Int] = [:]
         var result: [SurveyQuestionMeta] = []
         for question in raw {
@@ -154,12 +154,30 @@ enum TencentProvider {
             let page = question.text("page_id")
             if pages[page] == nil { pages[page] = pages.count + 1 }
             guard providerType != "description" else { continue }
-            let availableOptions = options(question)
-            let optionTexts = availableOptions.map {
-                ProviderJSONResponse.normalizedText($0.text("text")).replacingOccurrences(of: #"\{fillblank-[^{}]+\}"#, with: "", options: .regularExpression)
+            let choices = question.objects("options")
+            let optionTexts: [String]
+            var pageRaw: ProviderJSON?
+            if providerType == "chained_selects" {
+                guard let levels = question["levels"] as? [String], !levels.isEmpty else {
+                    throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷联动题缺少级别标题")
+                }
+                pageRaw = ["page": question["page"] ?? page, "levels": levels]
+                optionTexts = try chainedPaths(question).map { path in
+                    path.labels.map(ProviderJSONResponse.normalizedText).joined(separator: " / ")
+                }
+            } else if ["nps", "star", "matrix_star"].contains(providerType) {
+                optionTexts = scoreLabels(question)
+            } else {
+                optionTexts = choices.map {
+                    ProviderJSONResponse.normalizedText($0.text("text"))
+                        .replacingOccurrences(of: #"\{fillblank-[^{}]+\}"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             let rows = question.objects("sub_titles").map { ProviderJSONResponse.normalizedText($0.text("text")) }
-            let fillable = availableOptions.indices.filter { blankId(availableOptions[$0]) != nil }
+            let fillable = ["radio", "checkbox", "select"].contains(providerType)
+                ? choices.indices.filter { blankId(choices[$0], in: question) != nil }
+                : []
             let number = result.count + 1
             let isText = ["text", "textarea", "number"].contains(providerType)
             let rating = ["nps", "star"].contains(providerType)
@@ -176,7 +194,7 @@ enum TencentProvider {
                 logicParseStatus: hasLogic ? "unknown" : "none",
                 multiMinLimit: question["min_length"], multiMaxLimit: question["max_length"],
                 provider: .qq, providerQuestionId: question.text("id"), providerPageId: page, providerType: providerType,
-                unsupported: typeCodes[providerType] == nil || hasLogic,
+                providerPageRaw: pageRaw, unsupported: typeCodes[providerType] == nil || hasLogic,
                 unsupportedReason: hasLogic ? "包含尚未解析的问卷逻辑" : (typeCodes[providerType] == nil ? "暂不支持腾讯题型：\(providerType)" : ""),
                 required: question.flag("required")
             ))
@@ -185,66 +203,121 @@ enum TencentProvider {
     }
 
     static func encode(_ question: ProviderJSON, action: AnswerAction) throws -> [ProviderJSON] {
-        let id = question.text("id")
+        let id = question.text("id").isEmpty ? action.questionId : question.text("id")
         let type = question.text("type")
-        let choices = options(question)
         guard !id.isEmpty else { throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷题目缺少 ID") }
-        if ["text", "textarea", "number"].contains(type) {
-            return [["id": id, "type": type, "text": action.textValues.joined(separator: "\n")]]
-        }
-        if ["nps", "star"].contains(type) {
+        let payload: ProviderJSON
+        switch type {
+        case "text", "textarea", "number":
+            let values = action.textValues.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            payload = ["id": id, "type": type, "text": values.joined(separator: "\n")]
+        case "nps", "star":
             let index = action.scalarValue ?? action.selectedIndices.first ?? -1
-            guard choices.indices.contains(index) else { throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷评分超出有效范围") }
-            let score = choices[index].firstText("text", "id")
-            return [["id": "\(id)-\(score)", "type": type, "answer": score]]
-        }
-        if type.hasPrefix("matrix_") {
+            let scores = scoreLabels(question)
+            guard scores.indices.contains(index) else {
+                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷评分超出有效范围")
+            }
+            payload = ["id": id, "type": type, "text": scores[index]]
+        case "matrix_radio", "matrix_star":
             let rows = question.objects("sub_titles")
+            let choices = type == "matrix_radio" ? question.objects("options") : []
+            let scores = type == "matrix_star" ? scoreLabels(question) : []
             guard !rows.isEmpty, rows.count == action.matrixIndices.count else {
                 throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷矩阵行数不匹配")
             }
-            return try zip(rows, action.matrixIndices).map { row, index in
-                guard choices.indices.contains(index), !row.text("id").isEmpty else {
+            let groups: [ProviderJSON] = try zip(rows, action.matrixIndices).map { row, index in
+                let rowID = row.text("id")
+                guard !rowID.isEmpty else { throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷矩阵行缺少 ID") }
+                if type == "matrix_star", scores.indices.contains(index) {
+                    return ["id": rowID, "text": scores[index]]
+                }
+                guard choices.indices.contains(index), !choices[index].text("id").isEmpty else {
                     throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷矩阵选项不匹配")
                 }
-                let rowID = row.text("id")
-                let key = type == "matrix_radio"
-                    ? "\(id)_\(rowID)_\(choices[index].text("id"))"
-                    : "\(id)-\(rowID)-\(choices[index].firstText("text", "id"))"
-                return ["id": key, "type": type, "answer": "on"]
+                return ["id": rowID, "options": [checkedOption(choices[index])]]
             }
-        }
-
-        let selected = Set(action.selectedIndices)
-        guard !selected.isEmpty, selected.allSatisfy(choices.indices.contains),
-              type == "checkbox" || selected.count == 1 else {
-            throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷选项超出有效范围")
-        }
-        let encodedOptions: [ProviderJSON] = try choices.enumerated().map { index, option in
-            let optionID = option.text("id")
-            guard !optionID.isEmpty else { throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷选项缺少 ID") }
-            return ["id": optionID, "text": option.text("text"), "checked": selected.contains(index) ? 1 : 0]
-        }
-        let blanks: [ProviderJSON] = try action.optionFillTexts.map { index, value in
-            guard selected.contains(index), let identifier = blankId(choices[index]) else {
-                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷附加填空缺少 ID")
+            payload = ["id": id, "type": type, "groups": groups]
+        case "chained_selects":
+            let paths = try chainedPaths(question)
+            guard action.selectedIndices.count == 1, let index = action.selectedIndices.first,
+                  paths.indices.contains(index) else {
+                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷联动选项路径无效")
             }
-            return ["id": identifier, "text": value]
+            payload = ["id": id, "type": type, "id_list": paths[index].ids, "text_list": paths[index].labels]
+        case "radio", "checkbox", "select":
+            let choices = question.objects("options")
+            let selected = Set(action.selectedIndices)
+            guard !selected.isEmpty, selected.allSatisfy(choices.indices.contains),
+                  type == "checkbox" || selected.count == 1 else {
+                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷选项超出有效范围")
+            }
+            guard choices.allSatisfy({ !$0.text("id").isEmpty }) else {
+                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷选项缺少 ID")
+            }
+            let encodedOptions = selected.sorted().map { checkedOption(choices[$0]) }
+            let fills = Dictionary(action.optionFillTexts, uniquingKeysWith: { _, latest in latest })
+            let blanks: [ProviderJSON] = try selected.sorted().compactMap { index in
+                guard let value = fills[index]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+                    return nil
+                }
+                guard let identifier = blankId(choices[index], in: question) else {
+                    throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷附加填空缺少 ID")
+                }
+                return ["id": identifier, "value": value]
+            }
+            payload = ["id": id, "type": type, "blanks": blanks, "options": encodedOptions]
+        default:
+            throw SurveyProviderUnavailableAtRuntimeError("暂不支持腾讯题型：\(type)")
         }
-        return [["id": id, "type": type, "blanks": blanks, "options": encodedOptions]]
+        return [payload]
     }
 
-    private static func options(_ raw: ProviderJSON) -> [ProviderJSON] {
-        let values = raw.objects("options")
-        if raw["options"] != nil { return values }
-        guard ["nps", "star", "matrix_star"].contains(raw.text("type")) else { return [] }
-        let start = raw.text("type") == "nps" ? 0 : 1
-        let end = min(100, raw.int("max", default: raw.text("type") == "nps" ? 10 : 5))
-        return end >= start ? (start...end).map { ["id": String($0), "text": String($0)] } : []
+    private static func checkedOption(_ option: ProviderJSON) -> ProviderJSON {
+        ["id": option.text("id"), "text": option.text("text"), "checked": 1]
     }
 
-    private static func blankId(_ option: ProviderJSON) -> String? {
-        let candidates = [option.text("text"), option.text("id")] + option.object("blank_setting").values.map(JSONCoercion.asTrimmedString)
+    private static func scoreLabels(_ question: ProviderJSON) -> [String] {
+        let start = question.int("star_begin_num", default: question.text("type") == "nps" ? 0 : 1)
+        let count = question.int("star_num")
+        guard (1...10_000).contains(count), !start.addingReportingOverflow(count - 1).overflow else { return [] }
+        let scores = (0..<count).map { String(start + $0) }
+        return question.flag("revert_sort") ? Array(scores.reversed()) : scores
+    }
+
+    private static func chainedPaths(_ question: ProviderJSON) throws -> [(ids: [String], labels: [String])] {
+        var paths: [(ids: [String], labels: [String])] = []
+        func visit(_ raw: Any?, ids: [String], labels: [String]) throws {
+            guard let nodes = raw as? [[Any]], !nodes.isEmpty else {
+                throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷联动题缺少选项")
+            }
+            var seen = Set<String>()
+            for node in nodes {
+                guard (2...3).contains(node.count),
+                      let id = node[0] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      seen.insert(id).inserted,
+                      let label = node[1] as? String, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw SurveyProviderUnavailableAtRuntimeError("腾讯问卷联动选项节点无效")
+                }
+                let path = (ids + [id], labels + [label])
+                if node.count == 2 {
+                    paths.append(path)
+                } else {
+                    try visit(node[2], ids: path.0, labels: path.1)
+                }
+            }
+        }
+        try visit(question["groups"], ids: [], labels: [])
+        return paths
+    }
+
+    private static func blankId(_ option: ProviderJSON, in question: ProviderJSON) -> String? {
+        let id = option.text("id")
+        if !id.isEmpty, let setting = question.objects("blank_setting").first(where: {
+            $0.text("attach_id") == id && ["", "option"].contains($0.text("type").lowercased()) && !$0.text("id").isEmpty
+        }) {
+            return setting.text("id")
+        }
+        let candidates = [option.text("text"), id] + option.object("blank_setting").values.map(JSONCoercion.asTrimmedString)
         for text in candidates {
             if let range = text.range(of: #"fillblank-[A-Za-z0-9_-]+"#, options: .regularExpression) {
                 return String(text[range])
