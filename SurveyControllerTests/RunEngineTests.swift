@@ -120,7 +120,7 @@ final class RunEngineTests: XCTestCase {
         return config
     }
 
-    func waitForFinish(_ engine: RunEngine, timeout: TimeInterval = 10) async -> RunProgress {
+    func waitForFinish(_ engine: RunEngine) async -> RunProgress {
         for await event in engine.progressStream {
             if case .finished(let progress) = event { return progress }
         }
@@ -238,6 +238,33 @@ final class RunEngineTests: XCTestCase {
         XCTAssertEqual(final.successCount, 2)
         XCTAssertEqual(final.failureReasons["提交结果不确定"], 8)
         XCTAssertEqual(final.claimedCount, 2)
+    }
+
+    func test_unknown_result_does_not_requeue_reverse_fill_row() async {
+        let engine = RunEngine()
+        let reverseFill = ReverseFillSpec(
+            totalRows: 2,
+            samples: [
+                ReverseFillSample(row: 2, answers: [1: AnswerAction(textValues: ["第一行"])]),
+                ReverseFillSample(row: 3, answers: [1: AnswerAction(textValues: ["第二行"])]),
+            ],
+            unmatched: [], invalidRows: []
+        )
+        var config = makeConfig(target: 1)
+        config.reverseFill = ReverseFillRuntime(reverseFill)
+        engine.start(config: config, proxyPool: nil) { _, context in
+            guard let value = context.state.reverseFillAnswers[1]?.textValues.first else {
+                XCTFail("反填样本应可用")
+                return false
+            }
+            if value == "第一行" { throw SubmissionResultUnknownError(detail: "响应中断") }
+            XCTAssertEqual(value, "第二行")
+            return true
+        }
+        let final = await waitForFinish(engine)
+        XCTAssertEqual(final.phase, .finished)
+        XCTAssertEqual(final.successCount, 1)
+        XCTAssertEqual(final.failureReasons["提交结果不确定"], 1)
     }
 
     func test_unknown_limit_applies_across_workers() async {
