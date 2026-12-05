@@ -8,7 +8,7 @@
 - **项目性质**：SurveyController 官方 Windows 桌面端的 **macOS 端独立移植版**
 - **GitHub 仓库**：https://github.com/SurveyController/SurveyController-Mac
 - **License**：GPL-3.0（与官方一致）
-- **当前版本**：v1.2.0（官方桌面 v5.0.1，跟进 Windows a23e35f 与核心库 299b6bf）
+- **当前版本**：v1.3.0（跟进 Windows v5.1.0 与 surveycore-py v0.3.1）
 
 ## 官方源仓库
 
@@ -114,7 +114,7 @@ xcodebuild -project SurveyController.xcodeproj -scheme SurveyController \
 
 - 当前应用覆盖问卷星、腾讯问卷和 Credamo 见数，包含二维码图片、问卷星 Excel 反填和见数日期区间。
 - 答题核心支持自定义 AI、带候选的选项附加填空、信度计划、人设加权和分布处理。
-- Windows 行为基线是 `a23e35f`，核心库行为同时跟进 `SurveyController/surveycore-py` 的 `299b6bf`。问卷星保留 HTTPS 提交。
+- 本次跟进 Windows `v5.1.0`（`c27f603`）与 `SurveyController/surveycore-py` 的 `v0.3.1`（`03e40dc`）中的问卷星、腾讯题型和运行异常处理。问卷星保留 HTTPS 提交。
 - 协议与配置通过离线用例核对。服务端链路和未识别的复杂题型需要按平台单独验证。
 
 ## 踩坑记录
