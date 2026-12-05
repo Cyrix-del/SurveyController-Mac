@@ -20,12 +20,14 @@ public struct HTTPResponse: @unchecked Sendable {
 
 public enum TransportError: Error, LocalizedError {
     case network(String)
+    case connectionNotEstablished(String)
     case proxyConnection(String)
     case tlsTrust(String)
 
     public var errorDescription: String? {
         switch self {
-        case .network(let message), .proxyConnection(let message), .tlsTrust(let message): return message
+        case .network(let message), .connectionNotEstablished(let message),
+                .proxyConnection(let message), .tlsTrust(let message): return message
         }
     }
 }
@@ -205,22 +207,29 @@ public final class HTTPClient: @unchecked Sendable {
         } catch let error as TransportError {
             throw error
         } catch {
-            var underlying: NSError? = error as NSError
-            while let cause = underlying {
-                if cause.domain == "kCFErrorDomainCFNetwork" && [306, 307, 310].contains(cause.code) {
-                    throw TransportError.proxyConnection(error.localizedDescription)
-                }
-                underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+            throw Self.classifyTransportFailure(error, usingProxy: proxyAddress?.isEmpty == false)
+        }
+    }
+
+    static func classifyTransportFailure(_ error: Error, usingProxy: Bool) -> TransportError {
+        let message = error.localizedDescription
+        var underlying: NSError? = error as NSError
+        while let cause = underlying {
+            if cause.domain == "kCFErrorDomainCFNetwork" && [306, 307, 310].contains(cause.code) {
+                return .proxyConnection(message)
             }
-            let trustErrors: [URLError.Code] = [
-                .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+            underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        guard let code = (error as? URLError)?.code else { return .network(message) }
+        switch code {
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost:
+            return usingProxy ? .proxyConnection(message) : .connectionNotEstablished(message)
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
-                .clientCertificateRejected, .clientCertificateRequired,
-            ]
-            if let urlError = error as? URLError, trustErrors.contains(urlError.code) {
-                throw TransportError.tlsTrust(error.localizedDescription)
-            }
-            throw TransportError.network(error.localizedDescription)
+                .clientCertificateRejected, .clientCertificateRequired:
+            return .tlsTrust(message)
+        default:
+            return .network(message)
         }
     }
 
