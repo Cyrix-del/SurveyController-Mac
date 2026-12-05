@@ -25,6 +25,8 @@ public enum DefaultQuestionEntries {
                 multiTextBlankModes: entryType == "multi_text"
                     ? [String](repeating: textRandomNone, count: max(2, question.textInputs))
                     : [],
+                textRandomMode: entryType == "text" && question.forcedTexts.isEmpty
+                    && question.textInputLabels == ["姓名"] ? textRandomName : textRandomNone,
                 isLocation: question.isLocation || entryType == "location"
             )
         }

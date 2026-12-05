@@ -83,7 +83,7 @@ public enum WjxSubmitCodec {
     public static func formatStartTime(_ timestampSeconds: Int) -> String {
         let date = Date(timeIntervalSince1970: Double(timestampSeconds))
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 60 * 60)!
         let components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         return "\(components.year ?? 0)/\(components.month ?? 0)/\(components.day ?? 0) "
             + "\(components.hour ?? 0):\(components.minute ?? 0):\(components.second ?? 0)"
@@ -235,6 +235,7 @@ public enum WjxSubmitCodec {
 
     /// 对标 _skipped_submitdata_answer。
     public static func skippedSubmitdataAnswer(_ question: SurveyQuestionMeta) -> String {
+        if question.providerType == WjxMultilevel.providerType { return "(跳过)" }
         let typeCode = question.typeCode.trimmingCharacters(in: .whitespaces)
         let optionCount = max(1, question.options)
         let rows = max(1, question.rows)
@@ -245,7 +246,9 @@ public enum WjxSubmitCodec {
             return (0..<optionCount).map { _ in "-3" }.joined(separator: ",")
         case "6":
             return (0..<rows).map { "\($0 + 1)!-3" }.joined(separator: ",")
-        case "1", "2", "8", "9", "33", "34":
+        case "9", "33", "34":
+            return Array(repeating: "(跳过)", count: max(1, question.textInputs)).joined(separator: "^")
+        case "1", "2", "8":
             return "(跳过)"
         default:
             return "-3"
@@ -256,7 +259,8 @@ public enum WjxSubmitCodec {
     public static func submitdataFromActions(
         _ actions: [AnswerAction],
         questions: [SurveyQuestionMeta]? = nil,
-        skippedQuestionNums: [Int] = []
+        skippedQuestionNums: [Int] = [],
+        emptyQuestionNums: [Int] = []
     ) throws -> String {
         var actionByNum: [Int: AnswerAction] = [:]
         for action in actions where action.questionNum > 0 {
@@ -271,18 +275,21 @@ public enum WjxSubmitCodec {
             questionByNum[question.num] = question
         }
 
-        let orderedNums = Set(actionByNum.keys).union(skippedNums).sorted()
+        let emptyNums = Set(emptyQuestionNums.filter { $0 > 0 })
+        let orderedNums = Set(actionByNum.keys).union(skippedNums).union(emptyNums).sorted()
         var parts: [String] = []
         for questionNum in orderedNums {
             let answer: String
             if let action = actionByNum[questionNum] {
                 answer = submitdataAnswer(action)
+            } else if emptyNums.contains(questionNum) {
+                answer = ""
             } else if let question = questionByNum[questionNum] {
                 answer = skippedSubmitdataAnswer(question)
             } else {
                 answer = "-3"
             }
-            if questionNum <= 0 || answer.isEmpty { continue }
+            if answer.isEmpty && !emptyNums.contains(questionNum) { continue }
             parts.append("\(questionNum)$\(answer.replacingOccurrences(of: "，", with: ","))")
         }
         if parts.isEmpty {

@@ -148,7 +148,15 @@ public enum WjxHtmlParser {
                 }
 
                 let textInputCount = isMultilevel ? 0 : countTextInputs(questionDiv)
-                let textInputLabels = textInputCount > 1 ? extractTextInputLabels(questionDiv) : []
+                let textInputLabels: [String]
+                if textInputCount > 1 {
+                    textInputLabels = extractTextInputLabels(questionDiv)
+                } else if textInputCount == 1, ["1", "2"].contains(typeCode),
+                          try questionDiv.select("input[verify=姓名], textarea[verify=姓名]").first() != nil {
+                    textInputLabels = ["姓名"]
+                } else {
+                    textInputLabels = []
+                }
                 let hasGapfill = normalizeAttr(questionDiv.attrText("gapfill")) == "1"
                 let isTextLikeQuestion = shouldTreatAsTextLike(
                     typeCode, optionCount: optionCount, textInputCount: textInputCount,
@@ -450,6 +458,15 @@ public enum WjxHtmlParser {
         guard ["", "0"].contains(normalizeAttr(questionDiv.attrText("relation"))) else { return false }
         guard selfOrAncestorsHidden(questionDiv) else { return false }
         return countTextInputs(questionDiv) == 0
+    }
+
+    static func emptyGapfillQuestionNumbers(_ html: String) throws -> [Int] {
+        guard html.localizedCaseInsensitiveContains("gapfill") else { return [] }
+        let document = try SwiftSoup.parse(html)
+        return try document.select("#divQuestion div[topic][type=9][gapfill]").array().compactMap { div in
+            guard isHiddenEmptyGapfillPlaceholder(div, typeCode: "9") else { return nil }
+            return extractQuestionNumber(fromDiv: div)
+        }
     }
 
     static func hasQuestionAncestor(_ questionDiv: Element, until fieldset: Element) -> Bool {
@@ -1036,74 +1053,52 @@ public enum WjxHtmlParser {
     }
 
     static func textInputCandidates(_ questionDiv: Element) -> [Element] {
-        (try? questionDiv.select("input, textarea, span, div").array()) ?? []
+        ((try? questionDiv.select("input, textarea, span, div").array()) ?? []).filter { candidate in
+            guard candidate !== questionDiv else { return false }
+            let tag = candidate.tagName().lowercased()
+            let inputType = normalizeAttr(candidate.attrText("type")).lowercased()
+            let style = normalizeAttr(candidate.attrText("style")).lowercased()
+            if inputType == "hidden" || style.contains("display:none") || style.contains("visibility:hidden") {
+                return false
+            }
+            if tag == "input" {
+                guard inputType.isEmpty || textInputAllowedTypes.contains(inputType),
+                      !inputLooksLikeLocation(candidate) else { return false }
+                let next = try? candidate.nextElementSibling()
+                return !(next?.classValue().lowercased().contains("textedit") ?? false)
+            }
+            if tag == "textarea" { return true }
+            let classes = candidate.classValue().lowercased()
+            return (tag == "span" || tag == "div")
+                && (candidate.attrText("contenteditable").lowercased() == "true"
+                    || classes.contains("textcont") || classes.contains("textedit"))
+        }
     }
 
     static func countTextInputs(_ questionDiv: Element) -> Int {
-        var count = 0
-        for candidate in textInputCandidates(questionDiv) {
-            let tagName = candidate.tagName().lowercased()
-            let inputType = normalizeAttr(candidate.attrText("type")).lowercased()
-            let styleText = normalizeAttr(candidate.attrText("style")).lowercased()
-            let classText = (candidate.classValue()).lowercased()
-            let isTextcont = classText.contains("textcont") || classText.contains("textedit")
-
-            if inputType == "hidden" || styleText.contains("display:none") || styleText.contains("visibility:hidden") {
-                continue
-            }
-            if tagName == "input" && inputLooksLikeLocation(candidate) { continue }
-            if tagName == "textarea" || (tagName == "input" && textInputAllowedTypes.contains(inputType)) {
-                count += 1
-                continue
-            }
-            let contenteditable = normalizeAttr(candidate.attrText("contenteditable")).lowercased() == "true"
-            if (contenteditable || isTextcont) && ["span", "div"].contains(tagName) {
-                count += 1
-            }
-        }
-        return count
+        textInputCandidates(questionDiv).count
     }
 
     static func extractTextInputLabels(_ questionDiv: Element) -> [String] {
         var labels: [String] = []
         for candidate in textInputCandidates(questionDiv) {
-            let tagName = candidate.tagName().lowercased()
-            let inputType = normalizeAttr(candidate.attrText("type")).lowercased()
-            let styleText = normalizeAttr(candidate.attrText("style")).lowercased()
-            let classText = (candidate.classValue()).lowercased()
+            let classText = candidate.classValue().lowercased()
             let isTextcont = classText.contains("textcont") || classText.contains("textedit")
-
-            if inputType == "hidden" || styleText.contains("display:none") || styleText.contains("visibility:hidden") {
-                continue
+            var label = ""
+            for key in ["placeholder", "aria-label", "data-label"] {
+                label = normalizeAttr(candidate.attrText(key))
+                if !label.isEmpty { break }
             }
-            if tagName == "input" && inputLooksLikeLocation(candidate) { continue }
-
-            var isTextInput = false
-            if tagName == "textarea" || (tagName == "input" && textInputAllowedTypes.contains(inputType)) {
-                isTextInput = true
-            } else {
-                let contenteditable = normalizeAttr(candidate.attrText("contenteditable")).lowercased() == "true"
-                if (contenteditable || isTextcont) && ["span", "div"].contains(tagName) {
-                    isTextInput = true
-                }
+            if label.isEmpty {
+                label = previousSiblingText(candidate)
             }
-            if isTextInput {
-                var label = ""
-                for key in ["placeholder", "aria-label", "data-label"] {
-                    label = normalizeAttr(candidate.attrText(key))
-                    if !label.isEmpty { break }
-                }
-                if label.isEmpty {
-                    label = previousSiblingText(candidate)
-                }
-                if label.isEmpty {
-                    label = labelBeforeNode(candidate)
-                }
-                if label.isEmpty && isTextcont, let parent = candidate.parent() {
-                    label = labelBeforeNode(parent)
-                }
-                labels.append(label.isEmpty ? "填空\(labels.count + 1)" : label)
+            if label.isEmpty {
+                label = labelBeforeNode(candidate)
             }
+            if label.isEmpty && isTextcont, let parent = candidate.parent() {
+                label = labelBeforeNode(parent)
+            }
+            labels.append(label.isEmpty ? "填空\(labels.count + 1)" : label)
         }
         return labels
     }
@@ -1146,7 +1141,7 @@ public enum WjxHtmlParser {
                     }
                     break
                 }
-                if name == "br" { break }
+                if name == "br" || (name == "div" && !parts.isEmpty) { break }
                 let text = normalizeHtmlText(elementNode.textValue())
                 if !text.isEmpty { parts.append(text) }
             } else if let textNode = node as? TextNode {

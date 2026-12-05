@@ -135,7 +135,8 @@ public enum WjxProvider {
         if actions.isEmpty { return false }
 
         let submitdata = try WjxSubmitCodec.submitdataFromActions(
-            actions, questions: questions, skippedQuestionNums: plan.skippedQuestionNums
+            actions, questions: questions, skippedQuestionNums: plan.skippedQuestionNums,
+            emptyQuestionNums: try WjxHtmlParser.emptyGapfillQuestionNumbers(pageHtml)
         )
 
         // 时间与签名参数

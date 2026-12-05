@@ -248,6 +248,7 @@ final class HttpLogicPlannerTests: XCTestCase {
             AnswerAction(questionNum: question.num, kind: "choice", selectedIndices: [0])
         }
         XCTAssertEqual(plan.actions.map { $0.questionNum }, [1])
+        XCTAssertEqual(plan.skippedQuestionNums, [2])
         XCTAssertTrue(plan.terminatedEarly)
     }
 

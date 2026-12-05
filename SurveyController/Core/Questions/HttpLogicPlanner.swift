@@ -210,7 +210,7 @@ public enum HttpLogicPlanner {
         var skippedQuestionNums: [Int] = []
         var jumpTargetNum: Int? = nil
 
-        for question in ordered {
+        for (index, question) in ordered.enumerated() {
             let questionNum = question.num
             if questionNum <= 0 { continue }
 
@@ -238,6 +238,7 @@ public enum HttpLogicPlanner {
                 let (jumpTarget, terminatesSurvey) = resolveJumpTarget(question, action)
                 guard let jumpTarget else { continue }
                 if terminatesSurvey || jumpTarget > maxQuestionNum {
+                    skippedQuestionNums.append(contentsOf: ordered.suffix(from: index + 1).map(\.num))
                     return HttpLogicPlan(
                         actions: actions,
                         skippedQuestionNums: skippedQuestionNums,

@@ -113,17 +113,22 @@ final class WjxSubmitCodecTests: XCTestCase {
         )
     }
 
-    // 对标 _format_wjx_starttime 非补零格式
-    func test_format_starttime_is_not_zero_padded() {
-        // 2026-05-30 01:23:18 本地时间 → 固定TimeStamp：用 DateComponents 构造
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        var components = DateComponents()
-        components.year = 2026; components.month = 5; components.day = 30
-        components.hour = 1; components.minute = 23; components.second = 18
-        let date = calendar.date(from: components)!
-        let formatted = WjxSubmitCodec.formatStartTime(Int(date.timeIntervalSince1970))
-        XCTAssertEqual(formatted, "2026/5/30 1:23:18")
+    func test_format_starttime_uses_utc_plus_eight() {
+        XCTAssertEqual(WjxSubmitCodec.formatStartTime(0), "1970/1/1 8:0:0")
+        XCTAssertEqual(WjxSubmitCodec.formatStartTime(57_600), "1970/1/2 0:0:0")
+    }
+
+    func test_skipped_multi_blank_and_multilevel_questions_keep_their_placeholders() throws {
+        let questions = [
+            SurveyQuestionMeta(num: 2, typeCode: "7", providerType: WjxMultilevel.providerType),
+            SurveyQuestionMeta(num: 3, typeCode: "9", textInputs: 3),
+            SurveyQuestionMeta(num: 5, typeCode: "33", textInputs: 2),
+        ]
+        let payload = try WjxSubmitCodec.submitdataFromActions(
+            [AnswerAction(questionNum: 1, kind: "choice", selectedIndices: [0])],
+            questions: questions, skippedQuestionNums: [2, 3, 5], emptyQuestionNums: [4]
+        )
+        XCTAssertEqual(payload, "1$1}2$(跳过)}3$(跳过)^(跳过)^(跳过)}4$}5$(跳过)^(跳过)")
     }
 
     // 对标 _resolve_wjx_submit_start_seconds
