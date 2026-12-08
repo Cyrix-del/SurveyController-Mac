@@ -55,18 +55,17 @@ final class HTTPClientProxyTests: XCTestCase {
         }
     }
 
-    func test_authenticated_connect_sends_credentials_only_to_proxy() async throws {
+    func test_authenticated_proxy_configuration_sends_credentials_only_to_proxy() async throws {
         let proxy = try HTTPConnectProxyFixture(rejectCredentials: false)
         let port = try await proxy.start()
         let client = HTTPClient()
         let address = "127.0.0.1:\(port):test-user:test:password"
         defer { client.sessionForProxy(address).invalidateAndCancel() }
         do {
-            var request = URLRequest(url: URL(string: "http://fixture.invalid/fixture")!)
-            request.timeoutInterval = 3
-            let response = try await client.send(request, proxyAddress: address)
-            XCTAssertEqual(response.statusCode, 200)
-            XCTAssertEqual(response.text, "OK")
+            let configurations = client.sessionForProxy(address).configuration.proxyConfigurations
+            let response = try await proxy.request(using: configurations)
+            XCTAssertTrue(response.hasPrefix("HTTP/1.1 200 OK\r\n"))
+            XCTAssertTrue(response.hasSuffix("\r\n\r\nOK"))
             let (connectRequests, originRequests) = await proxy.requests()
             XCTAssertTrue(connectRequests.allSatisfy { $0.hasPrefix("CONNECT fixture.invalid:80 HTTP/1.1\r\n") })
             XCTAssertTrue(connectRequests.contains { $0.contains(HTTPConnectProxyFixture.authorizationHeader) })
@@ -147,6 +146,22 @@ private actor HTTPConnectProxyFixture {
         }
     }
 
+    func request(using configurations: [ProxyConfiguration]) async throws -> String {
+        // Exercise the session's proxy configuration without relaxing the app's HTTPS-only policy.
+        let privacy = NWParameters.PrivacyContext(description: "proxy-test")
+        privacy.proxyConfigurations = configurations
+        let parameters = NWParameters.tcp
+        parameters.setPrivacyContext(privacy)
+        let connection = NWConnection(host: "fixture.invalid", port: 80, using: parameters)
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 3) { connection.cancel() }
+        defer { connection.cancel() }
+        try await send("GET /fixture HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n\r\n", to: connection)
+        var response = Data()
+        while let data = try await receive(connection) { response.append(data) }
+        return String(decoding: response, as: UTF8.self)
+    }
+
     func requests() -> ([String], [String]) {
         (connectRequests, originRequests)
     }
@@ -183,20 +198,22 @@ private actor HTTPConnectProxyFixture {
     private func receiveHeaders(_ connection: NWConnection) async throws -> String {
         var buffer = Data()
         while buffer.range(of: Data("\r\n\r\n".utf8)) == nil {
-            let data: Data = try await withCheckedThrowingContinuation { continuation in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else if let data, !data.isEmpty {
-                        continuation.resume(returning: data)
-                    } else {
-                        continuation.resume(throwing: URLError(.badServerResponse))
-                    }
-                }
-            }
+            guard let data = try await receive(connection) else { throw URLError(.badServerResponse) }
             buffer.append(data)
         }
         return String(decoding: buffer, as: UTF8.self)
+    }
+
+    private func receive(_ connection: NWConnection) async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume(returning: data)
+                }
+            }
+        }
     }
 
     private func send(_ text: String, to connection: NWConnection) async throws {
