@@ -2,6 +2,7 @@
 // URLSession 封装：GET / POST 表单 / POST JSON，支持 per-session 代理。
 
 import Foundation
+import Network
 
 public struct HTTPResponse: @unchecked Sendable {
     public let statusCode: Int
@@ -69,6 +70,30 @@ public final class HTTPClient: @unchecked Sendable {
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
+        if let proxy = Self.authenticatedHTTPProxy(proxyAddress) {
+            configuration.proxyConfigurations = [proxy]
+        } else {
+            configuration.connectionProxyDictionary = Self.legacyProxyDictionary(proxyAddress)
+        }
+        let created = URLSession(configuration: configuration)
+        proxySessions[proxyAddress] = created
+        return created
+    }
+
+    private static func authenticatedHTTPProxy(_ address: String) -> ProxyConfiguration? {
+        // The built-in sources return host:port:account:password for an HTTP CONNECT proxy.
+        let fields = address.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+        guard fields.count == 4, !fields[0].isEmpty, !fields[2].isEmpty, !fields[3].isEmpty,
+              let number = UInt16(fields[1]), number != 0,
+              let port = NWEndpoint.Port(rawValue: number) else { return nil }
+
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(String(fields[0])), port: port)
+        let proxy = ProxyConfiguration(httpCONNECTProxy: endpoint)
+        proxy.applyCredential(username: String(fields[2]), password: String(fields[3]))
+        return proxy
+    }
+
+    private static func legacyProxyDictionary(_ proxyAddress: String) -> [AnyHashable: Any] {
         // 支持协议前缀（http://user:pass@host:port 或 host:port）
         var proxyHost = proxyAddress
         var port: Int = 80
@@ -85,7 +110,7 @@ public final class HTTPClient: @unchecked Sendable {
         if let separator = credentialsSeparator {
             host = String(host[separator.upperBound...])
         }
-        configuration.connectionProxyDictionary = [
+        return [
             kCFNetworkProxiesHTTPEnable as AnyHashable: true,
             kCFNetworkProxiesHTTPProxy as AnyHashable: host,
             kCFNetworkProxiesHTTPPort as AnyHashable: port,
@@ -93,9 +118,6 @@ public final class HTTPClient: @unchecked Sendable {
             kCFNetworkProxiesHTTPSProxy as AnyHashable: host,
             kCFNetworkProxiesHTTPSPort as AnyHashable: port,
         ]
-        let created = URLSession(configuration: configuration)
-        proxySessions[proxyAddress] = created
-        return created
     }
 
     func request(
