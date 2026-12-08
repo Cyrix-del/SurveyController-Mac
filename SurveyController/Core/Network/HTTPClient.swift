@@ -240,6 +240,9 @@ public final class HTTPClient: @unchecked Sendable {
             if cause.domain == "kCFErrorDomainCFNetwork" && [306, 307, 310].contains(cause.code) {
                 return .proxyConnection(message)
             }
+            if usingProxy, cause.domain == NSPOSIXErrorDomain, cause.code == Int(EAUTH) {
+                return .proxyConnection(message)
+            }
             underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError
         }
         guard let code = (error as? URLError)?.code else { return .network(message) }
